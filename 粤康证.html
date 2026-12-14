@@ -2283,30 +2283,86 @@ function syncUserToCloud(phone, userData){
   });
 }
 
-// 从云端拉取单个用户完整数据
+// CDN 兜底读取用户 JSON（微信内置浏览器访问 api.github.com 常不通时使用）
+// 注意：users/ 目录在默认分支 master 上（Pages 分支 gh-pages 只放网页和头像）
+function fetchUserFromCdn(phone){
+  const path = 'users/' + phone + '.json';
+  const urls = [
+    'https://raw.githubusercontent.com/' + GH_REPO + '/master/' + path,
+    'https://cdn.jsdelivr.net/gh/' + GH_REPO + '@master/' + path
+  ];
+  let i = 0;
+  const tryNext = () => {
+    if (i >= urls.length) return Promise.reject('CDN 不可用');
+    const url = urls[i++] + '?t=' + Date.now();
+    return fetch(url, { cache: 'no-store' })
+      .then(r => {
+        if (r.status === 404) return null;
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.text();
+      })
+      .then(txt => {
+        if (!txt) return null;
+        const obj = JSON.parse(txt);
+        if (!obj || obj.__notFound) return null;
+        return obj;
+      })
+      .catch(tryNext);
+  };
+  return tryNext();
+}
+
+// 从云端拉取单个用户完整数据（API 优先，失败自动回退 CDN）
 function fetchCloudUser(phone){
-  const token = getGhToken();
-  if (!token) return Promise.reject('无Token');
   const path = 'users/' + phone + '.json';
   const apiUrl = 'https://api.github.com/repos/' + GH_REPO + '/contents/' + path;
   return new Promise((resolve, reject) => {
     let done = false;
     const timer = setTimeout(() => { if (!done){ done = true; reject('超时'); } }, 15000);
     const finish = (err, data) => { if (done) return; done = true; clearTimeout(timer); if (err) reject(err); else resolve(data); };
-    fetch(apiUrl, { headers: ghHeaders() })
+    const fallback = () => {
+      fetchUserFromCdn(phone).then(d => finish(null, d || null)).catch(() => finish('网络错误'));
+    };
+    fetch(apiUrl, { headers: ghHeaders(), cache: 'no-store' })
       .then(r => {
-        if (r.status === 404){ finish(null, null); return; }
-        if (r.status >= 400){ finish('获取失败: HTTP ' + r.status); return; }
+        if (r.status === 404) return 'NOTFOUND';
+        if (r.status >= 400) return null;   // API 不通，交给 CDN 兜底
         return r.json();
       })
       .then(data => {
+        if (data === 'NOTFOUND'){ finish(null, null); return; }
         if (data && data.content){
-          const json = decodeURIComponent(escape(atob(data.content.replace(/\s/g, ''))));
-          finish(null, JSON.parse(json));
-        } else { finish(null, null); }
+          try {
+            const json = decodeURIComponent(escape(atob(data.content.replace(/\s/g, ''))));
+            finish(null, JSON.parse(json));
+          } catch(e){ fallback(); }
+          return;
+        }
+        fallback();
       })
-      .catch(() => finish('网络错误'));
+      .catch(() => fallback());
   });
+}
+
+// 把云端会员状态写入本地（防止 CDN 缓存旧数据覆盖刚开通的会员）
+function applyCloudVip(phone, next){
+  if (!next) return false;
+  const cur = store.get(userKey(phone, 'vip'), null);
+  // 云端读到的是未激活旧数据时，不得冲掉本地仍在有效期内的会员
+  if (!next.active && cur && cur.active && cur.expire > Date.now()) return false;
+  const same = cur && cur.active === next.active && cur.expire === next.expire && cur.plan === next.plan;
+  if (same) return false;
+  store.set(userKey(phone, 'vip'), next);
+  return true;
+}
+
+// 从云端刷新会员状态（管理员在后台开通后，客户端刷新页面即可生效）
+function syncVipFromCloud(phone){
+  if (!phone) return Promise.resolve(false);
+  return fetchCloudUser(phone).then(cloudUser => {
+    if (!cloudUser || !cloudUser.vip) return false;
+    return applyCloudVip(phone, cloudUser.vip);
+  }).catch(() => false);
 }
 
 // 从云端拉取所有用户列表（管理员用）
@@ -3551,9 +3607,9 @@ $('#btn-login').addEventListener('click', () => {
     if (cloudUser && cloudUser.cert && !isBlankCert(cloudUser.cert)){
       store.set(userKey(phone, 'cert'), cloudUser.cert);
     }
-    // 会员：云端有就用云端
-    if (cloudUser && cloudUser.vip && cloudUser.vip.active){
-      store.set(userKey(phone, 'vip'), cloudUser.vip);
+    // 会员：以云端为准（管理员在后台开通/撤销后立即生效）
+    if (cloudUser && cloudUser.vip){
+      applyCloudVip(phone, cloudUser.vip);
     }
     // 子用户：云端有就用云端
     if (cloudUser && cloudUser.subusers && cloudUser.subusers.length){
@@ -3677,10 +3733,22 @@ function deregister(){
   if (logged){
     go('v-home');
     initSealAndQr();
+    // 后台从云端同步会员状态：管理员刚在后台开通时，客户刷新页面即可生效
+    const curPhone = store.get('ykz_current_phone', null);
+    const wasVip = isCurrentUserVip();
+    syncVipFromCloud(curPhone).then(changed => {
+      if (!changed) return;
+      renderAll();
+      if (!wasVip && isCurrentUserVip()){
+        toast('会员已开通，欢迎使用完整功能', 3000);
+      }
+    });
     // 非会员登录后提示开通
-    if (!isCurrentUserVip()){
+    if (!wasVip){
       setTimeout(() => {
-        toast('您当前为注册用户，请联系管理员开通会员使用完整功能', 2800);
+        if (!isCurrentUserVip()){
+          toast('您当前为注册用户，请联系管理员开通会员使用完整功能', 2800);
+        }
       }, 1200);
     }
   } else {
@@ -3691,6 +3759,19 @@ function deregister(){
 
   // 启动闪屏：素材就绪后隐藏（最少 600ms，模拟冷启动）
   setTimeout(hideSplash, 800);
+
+  // 从微信切回前台时自动同步会员状态，无需手动刷新
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    if (!store.get('ykz_logged', false)) return;
+    const p = store.get('ykz_current_phone', null);
+    const before = isCurrentUserVip();
+    syncVipFromCloud(p).then(changed => {
+      if (!changed) return;
+      renderAll();
+      if (!before && isCurrentUserVip()) toast('会员已开通，欢迎使用完整功能', 3000);
+    });
+  });
 
   // 打印完成后回到正常状态
   window.addEventListener('afterprint', () => {
