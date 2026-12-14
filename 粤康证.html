@@ -983,6 +983,7 @@ input[type=file].hidden-file{
             <li>🔔 到期提醒与续期办理通知</li>
           </ul>
           <div class="vip-note">📞 开通会员请联系管理员，由管理员在后台授权开通。</div>
+          <button class="btn ghost block" style="margin-top:12px;" onclick="refreshVipNow()">🔄 管理员已开通？点此刷新会员</button>
         </div>
         <div class="safe-bottom"></div>
       </div>
@@ -2211,19 +2212,25 @@ function ghHeaders(){
   };
 }
 
-// 上传用户信息到云端（完整数据：密码+健康证+会员+子用户列表）
-function syncUserFullToCloud(phone, userData){
+// 上传用户信息到云端（密码+健康证+子用户列表）
+// 会员状态默认不由通用同步上传：只有当管理员开通/撤销（opts.includeVip）时才写 vip。
+// 否则客户端一旦读到 CDN 旧缓存，就会把云端已开通的会员覆盖成“未开通”。
+function syncUserFullToCloud(phone, userData, opts){
   const token = getGhToken();
   if (!token) return Promise.reject('无Token');
-  // 组装完整数据：用户信息 + 健康证 + 会员 + 子用户
+  // 组装完整数据：用户信息 + 健康证 + 子用户
   const full = Object.assign({}, userData || {});
   full.phone = phone;
   // 健康证：只上传本机真实存在的证照。绝不调用 getUserCert()（它会在缺失时凭空生成默认模板并污染云端）
   const cert = store.get(userKey(phone, 'cert'), null);
   if (cert && !isBlankCert(cert)) full.cert = cert;
-  // 会员：只上传本机真实存在的会员数据（不使用 getUserVip 的默认空值）
-  const vip = store.get(userKey(phone, 'vip'), null);
-  if (vip) full.vip = vip;
+  // 会员：只有显式开通/撤销才上传；其余情况从载荷中剔除，云端旧值由合并逻辑保留
+  if (opts && opts.includeVip){
+    const vip = store.get(userKey(phone, 'vip'), null);
+    if (vip) full.vip = vip;
+  } else {
+    delete full.vip;
+  }
   // 子用户（客户）列表
   const subusers = store.get('ykz_subusers_' + phone, []);
   if (subusers && subusers.length) full.subusers = subusers;
@@ -2365,6 +2372,25 @@ function syncVipFromCloud(phone){
   }).catch(() => false);
 }
 
+// 客户手动刷新会员（会员中心按钮，管理员开通后即时拉取）
+function refreshVipNow(){
+  const phone = store.get('ykz_current_phone', null);
+  if (!phone){ toast('请先登录', 2000); return; }
+  toast('正在从云端刷新会员状态…', 1800);
+  fetchCloudUser(phone).then(cu => {
+    if (!cu){ toast('云端未找到该账号，请确认登录手机号', 3000); return; }
+    applyCloudVip(phone, cu.vip || null);
+    renderAll();
+    if (isCurrentUserVip()){
+      toast('会员已生效，到期 ' + fmtExpire(getVip().expire), 3000);
+    } else {
+      toast('云端显示尚未开通会员，请联系管理员', 3000);
+    }
+  }).catch(() => {
+    toast('网络异常，刷新失败，请稍后重试', 3000);
+  });
+}
+
 // 从云端拉取所有用户列表（管理员用）
 function fetchCloudUsers(){
   const token = getGhToken();
@@ -2441,10 +2467,10 @@ function getUserVip(phone){
 }
 function saveUserVip(phone, vip){
   store.set(userKey(phone, 'vip'), vip);
-  // 同步到云端
+  // 同步到云端（显式携带 vip，这是会员写云端的唯一入口）
   const users = getUsers();
   const u = users[phone] || { phone:phone, registeredAt:Date.now() };
-  syncUserFullToCloud(phone, u).catch(() => {});
+  return syncUserFullToCloud(phone, u, { includeVip: true });
 }
 
 /* 判断当前登录用户是否为有效会员 */
@@ -2557,25 +2583,22 @@ function renderAdminUserList(phones, users){
 function adminToggleVip(phone, grant){
   if (!isAdmin()){ toast('请先登录管理员'); return; }
   if (!confirm((grant ? '确定为 ' + phone + ' 开通月度会员？' : '确定撤销 ' + phone + ' 的会员资格？'))) return;
+  let vipData;
   if (grant){
     const p = VIP_PLANS.find(x => x.id === 'monthly');
-    const expireTs = Date.now() + p.months * 30 * 86400000;
-    const vipData = { plan:p.id, expire:expireTs, active:true, grantedBy:'admin', grantedAt:Date.now() };
-    saveUserVip(phone, vipData);
-    const users = getUsers();
-    const u = users[phone] || { phone:phone, registeredAt:Date.now() };
-    u.vip = vipData;
-    syncUserFullToCloud(phone, u).catch(() => {});
-    toast('已为 ' + phone + ' 开通月度会员');
+    vipData = { plan:p.id, expire: Date.now() + p.months * 30 * 86400000, active:true, grantedBy:'admin', grantedAt:Date.now() };
   } else {
-    saveUserVip(phone, { plan:null, expire:0, active:false });
-    const users = getUsers();
-    const u = users[phone] || { phone:phone, registeredAt:Date.now() };
-    u.vip = { plan:null, expire:0, active:false };
-    syncUserFullToCloud(phone, u).catch(() => {});
-    toast('已撤销 ' + phone + ' 的会员');
+    vipData = { plan:null, expire:0, active:false };
   }
-  renderAdminPanel();
+  toast('正在同步到云端…', 1500);
+  // saveUserVip 会带着会员状态上传云端，成功后客户刷新/重登即可看到
+  saveUserVip(phone, vipData).then(() => {
+    toast(grant ? ('已为 ' + phone + ' 开通月度会员') : ('已撤销 ' + phone + ' 的会员'), 2500);
+    renderAdminPanel();
+  }).catch(err => {
+    toast('本机已更新，但云端同步失败：' + (typeof err === 'string' ? err : '网络错误') + '，客户可能看不到，请重试', 4000);
+    renderAdminPanel();
+  });
 }
 
 // 删除用户账号（本地+云端）
@@ -2619,33 +2642,32 @@ function adminGrant(){
   const phone = $('#in-admin-phone').value.trim();
   const planId = $('#in-admin-plan').value;
   if (!/^1\d{10}$/.test(phone)){ toast('请输入正确的手机号'); return; }
-  const users = getUsers();
   // 本地没有，可能是云端注册的用户，也允许授权
   const p = VIP_PLANS.find(x => x.id === planId);
   if (!p){ toast('套餐不存在'); return; }
   const startTs = (getUserVip(phone).active && getUserVip(phone).expire > Date.now()) ? getUserVip(phone).expire : Date.now();
   const expireTs = startTs + p.months * 30 * 86400000;
   const vipData = { plan:p.id, expire:expireTs, active:true, grantedBy:'admin', grantedAt:Date.now() };
-  saveUserVip(phone, vipData);
-  // 同步会员状态到云端
-  const cloudUser = users[phone] || { phone:phone, registeredAt:Date.now() };
-  cloudUser.vip = vipData;
-  syncUserToCloud(phone, cloudUser).catch(() => {});
-  toast('已为 ' + phone + ' 开通 ' + p.name);
-  renderAdminPanel();
+  toast('正在同步到云端…', 1500);
+  saveUserVip(phone, vipData).then(() => {
+    toast('已为 ' + phone + ' 开通 ' + p.name, 2500);
+    renderAdminPanel();
+  }).catch(err => {
+    toast('本机已更新，但云端同步失败：' + (typeof err === 'string' ? err : '网络错误') + '，请重试', 4000);
+    renderAdminPanel();
+  });
 }
 function adminRevoke(){
   if (!isAdmin()){ toast('请先登录管理员'); return; }
   const phone = $('#in-admin-phone').value.trim();
   if (!/^1\d{10}$/.test(phone)){ toast('请输入正确的手机号'); return; }
-  const users = getUsers();
-  saveUserVip(phone, { plan:null, expire:0, active:false });
-  // 同步撤销状态到云端
-  const cloudUser = users[phone] || { phone:phone, registeredAt:Date.now() };
-  cloudUser.vip = { plan:null, expire:0, active:false };
-  syncUserToCloud(phone, cloudUser).catch(() => {});
-  toast('已撤销 ' + phone + ' 的会员');
-  renderAdminPanel();
+  saveUserVip(phone, { plan:null, expire:0, active:false }).then(() => {
+    toast('已撤销 ' + phone + ' 的会员', 2500);
+    renderAdminPanel();
+  }).catch(err => {
+    toast('本机已撤销，但云端同步失败：' + (typeof err === 'string' ? err : '网络错误') + '，请重试', 4000);
+    renderAdminPanel();
+  });
 }
 
 /* =========================================================
