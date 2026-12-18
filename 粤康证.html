@@ -1578,11 +1578,11 @@ function uploadToGithub(base64DataUrl, filename){
     const branch = 'gh-pages'; // 与网页同源，微信里一定能访问
     const apiUrl = 'https://api.github.com/repos/' + repo + '/contents/' + path;
 
-    // 超时控制：15秒
+    // 超时控制：12秒（国内访问 GitHub 较慢，超时太久会卡住电子证生成）
     let done = false;
     const timer = setTimeout(() => {
-      if (!done){ done = true; reject('上传超时'); }
-    }, 15000);
+      if (!done){ done = true; reject('超时'); }
+    }, 12000);
 
     const finish = (err, url) => {
       if (done) return;
@@ -1627,7 +1627,15 @@ function uploadToGithub(base64DataUrl, filename){
             finish('上传响应异常');
           }
         }).catch(() => finish('解析响应失败'));
-      }).catch(err => finish('网络错误: ' + (err.message || err)));
+      }).catch(err => {
+        // 网络抖动导致的失败自动重试一次（不延长总超时）
+        if (!done && !doUpload._retried){
+          doUpload._retried = true;
+          setTimeout(() => doUpload(sha || null), 700);
+          return;
+        }
+        finish('网络错误: ' + (err.message || err));
+      });
     };
 
     doUpload(null);
@@ -1646,7 +1654,7 @@ function uploadToTelegra(base64DataUrl){
     fd.append('file', blob, 'avatar.jpg');
 
     let done = false;
-    const timer = setTimeout(() => { if (!done){ done = true; reject('超时'); } }, 15000);
+    const timer = setTimeout(() => { if (!done){ done = true; reject('超时'); } }, 6000);
 
     fetch('https://telegra.ph/upload', { method: 'POST', body: fd })
       .then(r => r.json())
@@ -1663,11 +1671,11 @@ function uploadToTelegra(base64DataUrl){
   });
 }
 
-// 多图床依次尝试
+// 多图床依次尝试：GitHub(Pages同源) → telegra → 再回 GitHub（网络抖动时二次机会）
 function uploadAvatarToHost(base64DataUrl, filename){
-  return uploadToGithub(base64DataUrl, filename).catch(() =>
-    uploadToTelegra(base64DataUrl)
-  );
+  return uploadToGithub(base64DataUrl, filename)
+    .catch(() => uploadToTelegra(base64DataUrl))
+    .catch(() => uploadToGithub(base64DataUrl, filename));
 }
 
 let selfieSegmentationLoader = null;
@@ -2917,40 +2925,50 @@ function ensureAvatarUrl(c){
     // 生成 300px 版本用于上传
     const img = new Image();
     img.onload = () => {
-      const maxSide = 300;
+      const maxSide = 240;
       let w = img.width, h = img.height;
       if (w > h && w > maxSide){ h = Math.round(h * maxSide / w); w = maxSide; }
       else if (h > maxSide){ w = Math.round(w * maxSide / h); h = maxSide; }
       const cv = document.createElement('canvas');
       cv.width = w; cv.height = h;
       cv.getContext('2d').drawImage(img, 0, 0, w, h);
-      const mediumAvatar = cv.toDataURL('image/jpeg', 0.8);
+      // 体积越小，国内网络上传成功率越高
+      const mediumAvatar = cv.toDataURL('image/jpeg', 0.7);
 
-      toast('正在上传头像到云端…', 3000);
+      toast('正在准备二维码与头像…', 2000);
       // 文件名带内容 hash：不同照片绝不共用同一个文件，避免 CDN 缓存旧图
       const tag = String(c.certNo || c.idCard || 'x').replace(/[^A-Za-z0-9_-]/g, '');
       const fname = 'avatar_' + hash + '_' + tag + '.jpg';
+      let settled = false;
+      let budget = null;
+      const finishAvatar = () => {
+        if (settled) return;
+        settled = true;
+        if (budget) clearTimeout(budget);
+        resolve();
+      };
+      // 国内网络上传可能很慢：最多等 9 秒，先出电子证，头像继续后台上传
+      budget = setTimeout(() => {
+        toast('云端较慢，先生成电子证，头像将在后台上传', 2600);
+        finishAvatar();
+      }, 9000);
       uploadAvatarToHost(mediumAvatar, fname).then(url => {
         c.avatarUrl = url;
         c._avatarHash = hash;
         c._avatarId = fname;
         c._avatarHost = url.indexOf('li452423.github.io') >= 0 ? 'pages' : 'remote';
         saveCert(c);
-        toast('头像上传成功', 1500);
-        resolve();
+        toast('头像已同步', 1200);
+        finishAvatar();
       }).catch(err => {
-        console.error('上传失败：', err);
+        console.error('头像云端同步失败：', err);
         const errMsg = (typeof err === 'string') ? err : JSON.stringify(err);
         // Token 可能失效，清除后下次重新输入
         if (errMsg.indexOf('401') >= 0 || errMsg.indexOf('403') >= 0 || errMsg.indexOf('Bad credentials') >= 0){
           store.del('ykz_gh_token');
-          toast('Token 无效或权限不足，请重新输入', 3000);
-        } else if (errMsg.indexOf('404') >= 0){
-          store.del('ykz_gh_token');
-          toast('仓库不存在或 Token 无 repo 权限', 3000);
-        } else {
-          toast('上传失败：' + errMsg.slice(0, 30), 3000);
         }
+        // 头像同步失败不影响电子证保存，只做温和提示
+        toast('头像云端同步未完成，电子证仍可正常保存；扫码页头像稍后再试', 3200);
         // 生成缩略图兜底
         c.avatarUrl = ''; // 清空错误的 CDN 链接
         c._avatarHash = hash;
@@ -2963,8 +2981,9 @@ function ensureAvatarUrl(c){
           tcv.getContext('2d').drawImage(timg, 0, 0, 40, 56);
           c.avatarTiny = tcv.toDataURL('image/jpeg', 0.3);
           saveCert(c);
-          resolve();
+          finishAvatar();
         };
+        timg.onerror = finishAvatar;
         timg.src = c.avatar;
       });
     };
